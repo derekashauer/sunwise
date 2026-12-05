@@ -9,6 +9,13 @@ class ClaudeService implements AIServiceInterface
     /** Models that accept server-side refusal fallback ("fallbacks": "default"). */
     private const FALLBACK_MODELS = ['claude-opus-5-5', 'claude-sonnet-5-5'];
 
+    /** Models that accept output_config.effort. */
+    private const EFFORT_MODELS = ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'];
+
+    /** Set once the API refuses an optional feature, so later calls skip it. */
+    private static bool $fallbackRejected = false;
+    private static bool $effortRejected = false;
+
     private string $apiKey;
     private string $model;
     private string $apiUrl = 'https://api.anthropic.com/v1/messages';
@@ -34,17 +41,20 @@ class ClaudeService implements AIServiceInterface
         return 'claude';
     }
 
+    /**
+     * Make a tiny request to prove the key and model work. Throws with the
+     * provider's own error message on failure, so Settings can show why.
+     */
     public function validateApiKey(): bool
     {
-        try {
-            // Make a minimal API call to validate the key
-            $response = $this->sendRequest([
-                ['type' => 'text', 'text' => 'Say "ok"']
-            ], 2000);
-            return !empty($response);
-        } catch (Exception $e) {
-            return false;
+        $response = $this->sendRequest([
+            ['type' => 'text', 'text' => 'Reply with the word ok.']
+        ], 2000, null, 'low');
+
+        if (empty($response)) {
+            throw new Exception('Claude answered with an empty reply.');
         }
+        return true;
     }
 
     /**
@@ -98,7 +108,7 @@ PROMPT;
                 'type' => 'text',
                 'text' => $prompt
             ]
-        ]);
+        ], 8000, null, 'medium');
 
         return $this->parseJsonResponse($response);
     }
@@ -170,7 +180,7 @@ PROMPT;
         $prompt = CarePlanPrompt::build($plant, $careLog, $season);
         $response = $this->sendRequest([
             ['type' => 'text', 'text' => $prompt]
-        ], 16000, CarePlanPrompt::schema());
+        ], 16000, CarePlanPrompt::schema(), 'medium');
 
         return $this->parseJsonResponse($response);
     }
@@ -239,7 +249,7 @@ INST;
         }
 
         // Send to Claude API
-        $response = $this->sendChatRequest($content, 8000);
+        $response = $this->sendChatRequest($content, 8000, 'low');
         $parsed = $this->parseJsonResponse($response);
 
         if ($parsed && isset($parsed['content'])) {
@@ -354,20 +364,24 @@ INST;
     /**
      * Send a multi-turn chat request to Claude.
      */
-    private function sendChatRequest(array $messages, int $maxTokens = 8000): ?string
+    private function sendChatRequest(array $messages, int $maxTokens = 8000, string $effort = 'medium'): ?string
     {
         return $this->callApi([
             'model' => $this->model,
             'max_tokens' => $maxTokens,
             'messages' => $messages,
-        ]);
+        ], $effort);
     }
 
     /**
      * Send a single-turn request to Claude. With a schema, the reply is
      * constrained to valid JSON matching it (structured outputs).
+     *
+     * @param string $effort 'low' for quick jobs, 'medium' for care plans and
+     *                       plant ID. Lower effort means less thinking, so a
+     *                       faster and cheaper answer.
      */
-    private function sendRequest(array $content, int $maxTokens = 8000, ?array $schema = null): ?string
+    private function sendRequest(array $content, int $maxTokens = 8000, ?array $schema = null, string $effort = 'low'): ?string
     {
         $data = [
             'model' => $this->model,
@@ -379,73 +393,108 @@ INST;
         if ($schema) {
             $data['output_config'] = ['format' => ['type' => 'json_schema', 'schema' => $schema]];
         }
-        return $this->callApi($data);
+        return $this->callApi($data, $effort);
     }
 
     /**
      * POST to the Messages API and return the reply's text.
      *
-     * Newer models think before answering, and the thinking counts toward
-     * max_tokens, which is why the limits here are much higher than before.
-     * Text is read from every text block, because a thinking block can come
-     * first. Opus 5.5 and Sonnet 5.5 requests opt into server-side fallback,
-     * so a rare safety decline is retried on another model automatically.
-     * Rate limits and overloads are retried twice with a short wait.
+     * - Text is read from every text block, because a thinking block comes first.
+     * - Opus 5.5 and Sonnet 5.5 opt into server-side refusal fallback.
+     * - If the API rejects an optional part of the request (fallback,
+     *   structured output or effort), the request is sent again once
+     *   without it, so a newer feature can never take AI down entirely.
+     * - Rate limits and overloads are retried; timeouts are not, since a
+     *   second long wait would only hit the server's time limit.
+     * - Errors say what the provider said, with the HTTP status.
      */
-    private function callApi(array $data): ?string
+    private function callApi(array $data, string $effort = 'low'): ?string
     {
         if (!$this->apiKey) {
             throw new Exception('Claude API key not configured');
         }
 
-        $headers = [
-            'Content-Type: application/json',
-            'x-api-key: ' . $this->apiKey,
-            'anthropic-version: 2023-06-01',
-        ];
-        if (in_array($this->model, self::FALLBACK_MODELS, true)) {
-            $headers[] = 'anthropic-beta: server-side-fallback-2026-07-01';
-            $data['fallbacks'] = 'default';
+        // AI answers can take a while; ask PHP for more time where allowed
+        @set_time_limit(300);
+
+        $useFallback = in_array($this->model, self::FALLBACK_MODELS, true) && !self::$fallbackRejected;
+        if (in_array($this->model, self::EFFORT_MODELS, true) && !self::$effortRejected) {
+            $data['output_config'] = ($data['output_config'] ?? []) + ['effort' => $effort];
         }
 
         $attempt = 0;
         while (true) {
             $attempt++;
-            $ch = curl_init($this->apiUrl);
-            curl_setopt_array($ch, [
-                CURLOPT_RETURNTRANSFER => true,
-                CURLOPT_POST => true,
-                CURLOPT_HTTPHEADER => $headers,
-                CURLOPT_POSTFIELDS => json_encode($data),
-                CURLOPT_TIMEOUT => 180,
-            ]);
+            $headers = [
+                'Content-Type: application/json',
+                'x-api-key: ' . $this->apiKey,
+                'anthropic-version: 2023-06-01',
+            ];
+            $body = $data;
+            if ($useFallback) {
+                $headers[] = 'anthropic-beta: server-side-fallback-2026-07-01';
+                $body['fallbacks'] = 'default';
+            }
 
-            $response = curl_exec($ch);
-            $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            $error = curl_error($ch);
-            curl_close($ch);
+            [$httpCode, $result, $curlError] = $this->post($headers, $body);
 
-            $retryable = $error || $httpCode === 429 || $httpCode >= 500;
+            if ($curlError) {
+                if (stripos($curlError, 'timed out') !== false) {
+                    throw new Exception('Claude took too long to answer (over 2 minutes). Try again, or pick a faster model in Settings.');
+                }
+                if ($attempt < 3) {
+                    sleep(2 * $attempt);
+                    continue;
+                }
+                throw new Exception('Could not reach Claude: ' . $curlError);
+            }
+
+            if ($httpCode === 200) {
+                break;
+            }
+
+            $message = $result['error']['message'] ?? 'Unknown error';
+            $lower = strtolower($message);
+
+            // Drop an optional feature the API refused, then try again once
+            if ($httpCode === 400) {
+                if ($useFallback && (str_contains($lower, 'fallback') || str_contains($lower, 'beta'))) {
+                    error_log('Claude rejected server-side fallback, retrying without it: ' . $message);
+                    self::$fallbackRejected = true;
+                    $useFallback = false;
+                    continue;
+                }
+                if (isset($data['output_config']['effort']) && str_contains($lower, 'effort')) {
+                    error_log('Claude rejected effort, retrying without it: ' . $message);
+                    self::$effortRejected = true;
+                    unset($data['output_config']['effort']);
+                    if (empty($data['output_config'])) {
+                        unset($data['output_config']);
+                    }
+                    continue;
+                }
+                if (isset($data['output_config']['format']) && (str_contains($lower, 'output_config') || str_contains($lower, 'schema') || str_contains($lower, 'format'))) {
+                    error_log('Claude rejected structured output, retrying without it: ' . $message);
+                    unset($data['output_config']['format']);
+                    if (empty($data['output_config'])) {
+                        unset($data['output_config']);
+                    }
+                    continue;
+                }
+            }
+
+            $retryable = in_array($httpCode, [429, 500, 502, 503, 504, 529], true);
             if ($retryable && $attempt < 3) {
                 sleep(2 * $attempt);
                 continue;
             }
-            break;
+
+            throw new Exception(self::describeError($httpCode, $message, $this->model));
         }
 
-        if ($error) {
-            throw new Exception('API request failed: ' . $error);
-        }
-
-        if ($httpCode !== 200) {
-            $errorData = json_decode($response, true);
-            throw new Exception('API error: ' . ($errorData['error']['message'] ?? 'Unknown error'));
-        }
-
-        $result = json_decode($response, true);
         $stopReason = $result['stop_reason'] ?? null;
         if ($stopReason === 'refusal') {
-            throw new Exception('The AI declined to answer this request.');
+            throw new Exception('Claude declined to answer this request.');
         }
 
         $text = '';
@@ -455,11 +504,60 @@ INST;
             }
         }
 
-        if ($stopReason === 'max_tokens' && isset($data['output_config'])) {
-            throw new Exception('The AI reply was cut off before it finished.');
+        if ($stopReason === 'max_tokens' && ($text === '' || isset($data['output_config']['format']))) {
+            throw new Exception('Claude ran out of room before finishing its answer.');
         }
 
         return $text !== '' ? $text : null;
+    }
+
+    /**
+     * One HTTP POST. Returns [status, decoded body, curl error].
+     */
+    private function post(array $headers, array $body): array
+    {
+        $ch = curl_init($this->apiUrl);
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_POST => true,
+            CURLOPT_HTTPHEADER => $headers,
+            CURLOPT_POSTFIELDS => json_encode($body),
+            CURLOPT_CONNECTTIMEOUT => 15,
+            CURLOPT_TIMEOUT => 120,
+        ]);
+        $response = curl_exec($ch);
+        $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $error = curl_error($ch);
+        curl_close($ch);
+
+        return [$httpCode, is_string($response) ? json_decode($response, true) : null, $error];
+    }
+
+    /**
+     * Turn an API error into a sentence that says what to do.
+     */
+    public static function describeError(int $httpCode, string $message, string $model): string
+    {
+        $lower = strtolower($message);
+        if ($httpCode === 401) {
+            return "Claude rejected the API key (401). Check or replace the key in Settings. ({$message})";
+        }
+        if ($httpCode === 403) {
+            return "This Claude API key isn't allowed to do that (403). ({$message})";
+        }
+        if ($httpCode === 404 || (str_contains($lower, 'model') && (str_contains($lower, 'not found') || str_contains($lower, 'does not exist') || str_contains($lower, 'not available') || str_contains($lower, 'access')))) {
+            return "Claude can't use the model {$model} with this key. Pick another model in Settings. ({$message})";
+        }
+        if (str_contains($lower, 'credit') || str_contains($lower, 'billing')) {
+            return "Your Claude account is out of credit. Add credit in the Anthropic Console. ({$message})";
+        }
+        if ($httpCode === 429) {
+            return "Claude's rate limit was hit (429). Wait a minute and try again. ({$message})";
+        }
+        if ($httpCode === 529 || $httpCode >= 500) {
+            return "Claude is overloaded or having problems right now ({$httpCode}). Try again shortly. ({$message})";
+        }
+        return "Claude API error ({$httpCode}): {$message}";
     }
 
     /**
@@ -553,108 +651,9 @@ PROMPT;
      */
     public function analyzeCheckData(array $checkData, array $recentChecks, array $plantInfo, array $currentTasks): ?array
     {
-        $species = $plantInfo['species'] ?? 'Unknown plant';
-
-        // Format current check
-        $currentCheck = "Current Check:\n";
-        if (isset($checkData['moisture_level'])) {
-            $moistureLabel = $checkData['moisture_level'] <= 3 ? 'dry' : ($checkData['moisture_level'] <= 7 ? 'moist' : 'wet');
-            $currentCheck .= "- Moisture: {$checkData['moisture_level']}/10 ($moistureLabel)\n";
-        }
-        if (!empty($checkData['light_reading'])) {
-            $currentCheck .= "- Light: {$checkData['light_reading']} foot-candles\n";
-        }
-        if (isset($checkData['general_health'])) {
-            $currentCheck .= "- Health rating: {$checkData['general_health']}/5\n";
-        }
-
-        $observations = [];
-        if (!empty($checkData['new_growth'])) $observations[] = 'new growth observed';
-        if (!empty($checkData['yellowing_leaves'])) $observations[] = 'yellowing leaves';
-        if (!empty($checkData['brown_tips'])) $observations[] = 'brown tips';
-        if (!empty($checkData['pests_observed'])) {
-            $pestInfo = 'pests observed';
-            if (!empty($checkData['pest_notes'])) {
-                $pestInfo .= " ({$checkData['pest_notes']})";
-            }
-            $observations[] = $pestInfo;
-        }
-        if (!empty($checkData['dusty_dirty'])) $observations[] = 'plant is dusty/dirty';
-
-        if (!empty($observations)) {
-            $currentCheck .= "- Observations: " . implode(', ', $observations) . "\n";
-        }
-        if (!empty($checkData['notes'])) {
-            $currentCheck .= "- Notes: {$checkData['notes']}\n";
-        }
-
-        // Format recent checks for trend analysis
-        $recentHistory = "";
-        if (!empty($recentChecks)) {
-            $recentHistory = "\n\nRecent Check History (for trend analysis):\n";
-            foreach (array_slice($recentChecks, 0, 5) as $check) {
-                $date = date('M j', strtotime($check['recorded_at'] ?? $check['performed_at'] ?? 'now'));
-                $recentHistory .= "\n$date:";
-                if (isset($check['moisture_level'])) {
-                    $recentHistory .= " moisture={$check['moisture_level']}/10";
-                }
-                if (isset($check['general_health'])) {
-                    $recentHistory .= " health={$check['general_health']}/5";
-                }
-                if (!empty($check['light_reading'])) {
-                    $recentHistory .= " light={$check['light_reading']}fc";
-                }
-            }
-        }
-
-        // Format current tasks
-        $tasksInfo = "";
-        if (!empty($currentTasks)) {
-            $tasksInfo = "\n\nCurrent Care Schedule:\n";
-            foreach (array_slice($currentTasks, 0, 5) as $task) {
-                $interval = $task['recurrence_interval'] ?? '?';
-                $tasksInfo .= "- {$task['task_type']}: every {$interval} days\n";
-            }
-        }
-
-        $location = $plantInfo['location'] ?? 'Not specified';
-        $lightCondition = $plantInfo['light_condition'] ?? 'Not specified';
-
-        $prompt = <<<PROMPT
-Analyze this plant check data and provide a brief, actionable insight.
-
-Plant: {$species}
-Location: {$location}
-Light condition: {$lightCondition}
-
-{$currentCheck}
-{$recentHistory}
-{$tasksInfo}
-
-Based on this data, provide ONE focused insight. Consider:
-- Trends in moisture or health over time
-- Whether current care schedule seems appropriate
-- Any concerning patterns or positive signs
-- Specific actions the owner should take
-
-Respond ONLY with valid JSON:
-{
-    "type": "info|warning|success",
-    "message": "1-2 sentence insight with specific, actionable advice",
-    "suggestion": {
-        "action": "adjust_watering|adjust_light|treat_pests|clean_plant|monitor|none",
-        "details": "Specific suggestion if applicable, otherwise null"
-    }
-}
-
-Use "success" type for positive observations (new growth, improving health).
-Use "warning" for concerning patterns that need attention.
-Use "info" for neutral observations or minor suggestions.
-PROMPT;
-
         $response = $this->sendRequest([
-            ['type' => 'text', 'text' => $prompt]
-        ], 4000);
+            ['type' => 'text', 'text' => CheckInsightPrompt::build($checkData, $recentChecks, $plantInfo, $currentTasks)]
+        ], 4000, CheckInsightPrompt::schema());
 
         return $this->parseJsonResponse($response);
     }

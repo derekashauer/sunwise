@@ -810,6 +810,7 @@ class SettingsController
      */
     public function testAiConnection(array $params, array $body, ?int $userId): array
     {
+        $aiService = null;
         try {
             $aiService = AIServiceFactory::getForUser($userId);
             $valid = $aiService->validateApiKey();
@@ -830,10 +831,13 @@ class SettingsController
                 ];
             }
         } catch (Exception $e) {
-            ClaudeService::logUsage($userId, 'test', false, $e->getMessage());
+            $model = $aiService ? $aiService->getModel() : null;
+            ClaudeService::logUsage($userId, 'test', false, $e->getMessage(), $model);
             return [
                 'success' => false,
-                'message' => $e->getMessage()
+                'message' => $e->getMessage(),
+                'provider' => $aiService ? $aiService->getProviderName() : null,
+                'model' => $model
             ];
         }
     }

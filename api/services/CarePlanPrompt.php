@@ -286,7 +286,7 @@ PROMPT;
             'type' => 'object',
             'properties' => [
                 'reasoning' => ['type' => 'string'],
-                'next_photo_check' => ['type' => 'string', 'format' => 'date'],
+                'next_photo_check' => ['type' => 'string'],
                 'photo_check_reason' => ['type' => 'string'],
                 'tasks' => [
                     'type' => 'array',
@@ -297,7 +297,7 @@ PROMPT;
                                 'type' => 'string',
                                 'enum' => ['water', 'fertilize', 'trim', 'repot', 'rotate', 'mist', 'check', 'change_water', 'check_roots', 'pot_up'],
                             ],
-                            'due_date' => ['type' => 'string', 'format' => 'date'],
+                            'due_date' => ['type' => 'string'],
                             'recurrence' => [
                                 'type' => 'object',
                                 'properties' => [
