@@ -33,15 +33,14 @@ class OpenAIService implements AIServiceInterface
 
     public function validateApiKey(): bool
     {
-        try {
-            // Make a minimal API call to validate the key
-            $response = $this->sendRequest([
-                ['role' => 'user', 'content' => 'Say "ok"']
-            ], 2000);
-            return !empty($response);
-        } catch (Exception $e) {
-            return false;
+        // Throws with OpenAI's own message on failure, so Settings can show why
+        $response = $this->sendRequest([
+            ['role' => 'user', 'content' => 'Reply with the word ok.']
+        ], 2000);
+        if (empty($response)) {
+            throw new Exception('OpenAI answered with an empty reply.');
         }
+        return true;
     }
 
     public function identifyPlant(string $imagePath): ?array
@@ -334,6 +333,8 @@ INST;
             throw new Exception('OpenAI API key not configured');
         }
 
+        @set_time_limit(300);
+
         $data = [
             'model' => $this->model,
             'max_completion_tokens' => $maxTokens,
@@ -359,40 +360,83 @@ INST;
                     'Authorization: Bearer ' . $this->apiKey
                 ],
                 CURLOPT_POSTFIELDS => json_encode($data),
-                CURLOPT_TIMEOUT => 180
+                CURLOPT_CONNECTTIMEOUT => 15,
+                CURLOPT_TIMEOUT => 120
             ]);
 
             $response = curl_exec($ch);
-            $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
             $error = curl_error($ch);
             curl_close($ch);
 
-            $retryable = $error || $httpCode === 429 || $httpCode >= 500;
-            if ($retryable && $attempt < 3) {
+            if ($error) {
+                if (stripos($error, 'timed out') !== false) {
+                    throw new Exception('OpenAI took too long to answer (over 2 minutes). Try again, or pick a faster model in Settings.');
+                }
+                if ($attempt < 3) {
+                    sleep(2 * $attempt);
+                    continue;
+                }
+                throw new Exception('Could not reach OpenAI: ' . $error);
+            }
+
+            $result = is_string($response) ? json_decode($response, true) : null;
+            if ($httpCode === 200) {
+                break;
+            }
+
+            $message = $result['error']['message'] ?? 'Unknown error';
+            $lower = strtolower($message);
+
+            // Some models don't support structured outputs: drop it and retry once
+            if ($httpCode === 400 && isset($data['response_format'])
+                && (str_contains($lower, 'response_format') || str_contains($lower, 'json_schema') || str_contains($lower, 'schema'))) {
+                error_log('OpenAI rejected structured output, retrying without it: ' . $message);
+                unset($data['response_format']);
+                continue;
+            }
+
+            if (in_array($httpCode, [429, 500, 502, 503, 504], true) && $attempt < 3
+                && !str_contains($lower, 'quota')) {
                 sleep(2 * $attempt);
                 continue;
             }
-            break;
+
+            throw new Exception(self::describeError($httpCode, $message, $this->model));
         }
 
-        if ($error) {
-            throw new Exception('API request failed: ' . $error);
-        }
-
-        if ($httpCode !== 200) {
-            $errorData = json_decode($response, true);
-            throw new Exception('API error: ' . ($errorData['error']['message'] ?? 'Unknown error'));
-        }
-
-        $result = json_decode($response, true);
         $choice = $result['choices'][0] ?? [];
         if (!empty($choice['message']['refusal'])) {
-            throw new Exception('The AI declined to answer this request.');
+            throw new Exception('OpenAI declined to answer this request.');
         }
-        if (($choice['finish_reason'] ?? null) === 'length' && $schema) {
-            throw new Exception('The AI reply was cut off before it finished.');
+        if (($choice['finish_reason'] ?? null) === 'length' && (empty($choice['message']['content']) || $schema)) {
+            throw new Exception('OpenAI ran out of room before finishing its answer.');
         }
         return $choice['message']['content'] ?? null;
+    }
+
+    /**
+     * Turn an API error into a sentence that says what to do.
+     */
+    public static function describeError(int $httpCode, string $message, string $model): string
+    {
+        $lower = strtolower($message);
+        if ($httpCode === 401) {
+            return "OpenAI rejected the API key (401). Check or replace the key in Settings. ({$message})";
+        }
+        if ($httpCode === 404 || (str_contains($lower, 'model') && (str_contains($lower, 'does not exist') || str_contains($lower, 'not found') || str_contains($lower, 'access')))) {
+            return "OpenAI can't use the model {$model} with this key. Pick another model in Settings. ({$message})";
+        }
+        if (str_contains($lower, 'quota') || str_contains($lower, 'billing') || str_contains($lower, 'credit')) {
+            return "Your OpenAI account is out of credit or over its quota. Check billing on platform.openai.com. ({$message})";
+        }
+        if ($httpCode === 429) {
+            return "OpenAI's rate limit was hit (429). Wait a minute and try again. ({$message})";
+        }
+        if ($httpCode >= 500) {
+            return "OpenAI is having problems right now ({$httpCode}). Try again shortly. ({$message})";
+        }
+        return "OpenAI API error ({$httpCode}): {$message}";
     }
 
     /**

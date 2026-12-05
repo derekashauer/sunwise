@@ -137,8 +137,8 @@ function formatTimeAgo(dateStr) {
           <p class="text-sm mt-0.5 opacity-90">{{ aiStatus.status_message }}</p>
 
           <!-- Last error details for errors -->
-          <p v-if="aiStatus.last_error && ['error', 'credit_issue'].includes(aiStatus.status)" class="text-xs mt-1 opacity-75">
-            Last error: {{ aiStatus.last_error.message?.substring(0, 100) }}{{ aiStatus.last_error.message?.length > 100 ? '...' : '' }}
+          <p v-if="aiStatus.last_error?.message && ['error', 'warning', 'credit_issue'].includes(aiStatus.status)" class="text-xs mt-1 break-words">
+            Last error: {{ aiStatus.last_error.message }}
           </p>
 
           <!-- Action link -->

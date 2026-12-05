@@ -145,11 +145,12 @@ async function testAiConnection() {
     if (response.success) {
       window.$toast?.success(`AI connected: ${response.provider} (${response.model})`)
     } else {
-      window.$toast?.error(response.message || 'Connection failed')
+      const who = response.provider ? `${response.provider === 'claude' ? 'Claude' : 'OpenAI'}${response.model ? ` (${response.model})` : ''}: ` : ''
+      window.$toast?.error(`${who}${response.message || 'Connection failed'}`, { duration: 15000 })
     }
     await loadAiStatus()
   } catch (e) {
-    window.$toast?.error(e.message || 'Connection test failed')
+    window.$toast?.error(e.message || 'Connection test failed', { duration: 15000 })
   } finally {
     testingConnection.value = false
   }
@@ -721,27 +722,27 @@ const galleryUrl = computed(() => {
             <div
               v-for="(log, index) in aiStatus?.recent_log"
               :key="index"
-              class="flex items-center justify-between py-1.5 px-2 text-xs rounded-lg"
+              class="py-1.5 px-2 text-xs rounded-lg"
               :class="log.success ? 'bg-cream-50' : 'bg-terracotta-50'"
             >
-              <div class="flex items-center gap-2">
-                <span
-                  class="w-1.5 h-1.5 rounded-full"
-                  :class="log.success ? 'bg-sage-500' : 'bg-terracotta-500'"
-                ></span>
-                <span class="font-medium" :class="log.success ? 'text-charcoal-600' : 'text-terracotta-700'">
-                  {{ formatAiAction(log.action) }}
-                </span>
-                <span v-if="log.model" class="text-charcoal-400">
-                  {{ log.model.split('-').slice(0, 2).join('-') }}
-                </span>
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2 min-w-0">
+                  <span
+                    class="w-1.5 h-1.5 rounded-full flex-shrink-0"
+                    :class="log.success ? 'bg-sage-500' : 'bg-terracotta-500'"
+                    aria-hidden="true"
+                  ></span>
+                  <span class="font-medium" :class="log.success ? 'text-charcoal-600' : 'text-terracotta-700'">
+                    {{ formatAiAction(log.action) }}
+                  </span>
+                  <span v-if="log.model" class="text-charcoal-500 truncate">{{ log.model }}</span>
+                </div>
+                <span class="text-charcoal-500 flex-shrink-0">{{ formatRelativeTime(log.created_at) }}</span>
               </div>
-              <div class="flex items-center gap-2">
-                <span v-if="!log.success && log.error_message" class="text-terracotta-600 truncate max-w-[100px]" :title="log.error_message">
-                  {{ log.error_message.substring(0, 20) }}...
-                </span>
-                <span class="text-charcoal-400">{{ formatRelativeTime(log.created_at) }}</span>
-              </div>
+              <!-- The whole error, so it's clear what went wrong -->
+              <p v-if="!log.success && log.error_message" class="mt-1 ml-3.5 text-terracotta-700 break-words select-text">
+                {{ log.error_message }}
+              </p>
             </div>
           </div>
         </div>
